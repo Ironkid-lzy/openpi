@@ -144,6 +144,15 @@ def create_torch_dataset(
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
         },
     )
+    if data_config.episodes is not None:
+        # This pinned LeRobot version indexes action windows by original episode IDs.
+        # Keep its full episode index, then select rows for the requested episodes.
+        selected_episodes = set(data_config.episodes)
+        episode_ids = np.asarray(dataset.hf_dataset["episode_index"])
+        indices = np.flatnonzero(np.isin(episode_ids, list(selected_episodes))).tolist()
+        if set(episode_ids[indices]) != selected_episodes:
+            raise ValueError(f"Episode subset contains unknown IDs: {selected_episodes - set(episode_ids[indices])}")
+        dataset = torch.utils.data.Subset(dataset, indices)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])

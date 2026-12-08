@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.ur5e_single_camera_policy as ur5e_single_camera_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -65,6 +66,8 @@ class AssetsConfig:
 class DataConfig:
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
+    # Optional LeRobot episode subset; keep training and held-out episodes separate.
+    episodes: tuple[int, ...] | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -352,6 +355,37 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
             repack_transforms=repack_transform,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotUR5eSingleCameraDataConfig(DataConfigFactory):
+    repo_id: str = "local/ur5e_yellow_cube_white_plate"
+    episodes: tuple[int, ...] | None = None
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            episodes=self.episodes,
+            # Map LeRobot column names to the keys consumed by the UR5e policy.
+            repack_transforms=_transforms.Group(
+                inputs=[
+                    _transforms.RepackTransform(
+                        {
+                            "observation/image": "image",
+                            "observation/state": "state",
+                            "actions": "actions",
+                            "prompt": "prompt",
+                        }
+                    )
+                ]
+            ),
+            data_transforms=_transforms.Group(
+                inputs=[ur5e_single_camera_policy.Inputs()],
+                outputs=[ur5e_single_camera_policy.Outputs()],
+            ),
+            model_transforms=ModelTransformFactory()(model_config),
         )
 
 
@@ -739,6 +773,64 @@ _CONFIGS = [
         ).get_freeze_filter(),
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_ur5e_single_camera_lora",
+        # Five steps only verify the SFT pipeline; this is not a trained task policy.
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            # π0.5 reads the current TCP state from prompt tokens; UR5e actions are relative to it.
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotUR5eSingleCameraDataConfig(base_config=DataConfig(prompt_from_task=True)),
+        batch_size=1,
+        num_workers=2,
+        num_train_steps=5,
+        save_interval=5,
+        log_interval=1,
+        ema_decay=None,
+        wandb_enabled=False,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+    ),
+    TrainConfig(
+        name="pi05_ur5e_single_camera_lora_teacher",
+        # Deterministic episode split: 43 train, 5 held out for later evaluation.
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotUR5eSingleCameraDataConfig(
+            base_config=DataConfig(prompt_from_task=True),
+            episodes=tuple(i for i in range(48) if i not in (0, 10, 20, 30, 40)),
+        ),
+        batch_size=1,
+        num_workers=2,
+        num_train_steps=30_000,
+        save_interval=1_000,
+        log_interval=100,
+        ema_decay=None,
+        wandb_enabled=False,
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=10,
+            discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora",
+            action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
     ),
     TrainConfig(
         name="pi05_libero",
