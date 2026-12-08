@@ -20,7 +20,7 @@
 
 ### 当前任务
 
-π0.5 SFT 已在自有 UR5e 数据上完成状态条件输入的五步短跑；详见下方“UR5e 状态输入修正与重跑”。下一阶段是规划正式 teacher 训练及独立评估。
+π0.5 在自有 UR5e 数据上的 30,000 步 LoRA teacher 训练已完成，最终 checkpoint 已重载并对真实样本推理；下一阶段是在保留的 episode 上做离线评估，再决定是否开展闭环测试。
 
 ### UR5e 自有数据迁移预检（2026-12-08）
 
@@ -79,3 +79,9 @@
 
 - 在 `src/openpi/policies/ur5e_single_camera_policy.py` 补充中文说明：图像格式、缺失视角的 mask、每个未来目标相对同一当前实测 TCP 的平移与 SO(3) 旋转、夹爪绝对量，以及推理输出的逆变换。只修改注释和文档字符串，未改变策略逻辑。当前基准提交仍为 `215abfb217dbac7d5f1273282331b9b1866c0479`；训练配置、数据来源和外部 checkpoint 路径同上。
 - 验证：`.venv/bin/ruff check src/openpi/policies/ur5e_single_camera_policy.py`、`.venv/bin/ruff format --check src/openpi/policies/ur5e_single_camera_policy.py`、`git diff --check` 通过；使用 `.venv/bin/python` 对非平凡姿态的两步目标执行 `Inputs`/`Outputs` 往返及单相机 mask 检查通过。未启动新的训练；下一步仍是监控正式 teacher 并做保留 episode 的离线评估。
+
+### UR5e LoRA teacher 训练完成（2026-12-08）
+
+- 基于提交 `53ae823` 中的 `pi05_ur5e_single_camera_lora_teacher` 配置，从官方 `pi05_base` 初始化，在 RTX 5090 上完成 30,000 步 JAX LoRA SFT。训练数据为 43 条 episode、13,792 帧；`0, 10, 20, 30, 40` 五条 episode 保留给评估。训练集归一化统计与启动、恢复命令见上文；恢复后的日志为 `data/training_logs/teacher_lora_30k_43ep.log`。
+- 最后记录的 `Step 29900` 百步平均 loss 为 `0.0078`、梯度范数为 `0.2278`，均有限。日志显示 30,000/30,000 步完成，最终 checkpoint 在 `checkpoints/pi05_ur5e_single_camera_lora_teacher/teacher_lora_30k_43ep/29999`（约 8.7 GB）；Orbax 报告异步保存完成且无错误。训练进程已退出。
+- 使用 `policy_config.create_trained_policy` 从该 checkpoint 重载，并对训练集真实单相机观测推理，输出绝对 TCP 目标形状 `(10,7)` 且全部有限；重载日志为 `data/training_logs/teacher_lora_30k_43ep_reload.log`。这证明最终产物可加载和推理，不代表泛化性能或闭环成功率。定时监控已在完成后停用。下一步是在保留 episode 上报告离线位置/姿态误差，再进行任务闭环评估。
