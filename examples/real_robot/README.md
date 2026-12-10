@@ -76,3 +76,6 @@ and gripper opening. The inference observation must contain
 `observation/image` and `observation/state` with the same conventions as the
 training data, plus the task prompt. Servo timing and hardware safety require
 independent validation before robot execution.
+
+For the CM implementation and policy server commands,
+see the [UR5e VAP reproduction guide](../../docs/ur5e_vap_reproduction.md).

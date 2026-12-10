@@ -1,4 +1,10 @@
+"""OpenPI 的 π0 和 π0.5 JAX 动作模型。
+
+训练流匹配时并行读取观测与动作。推理时缓存观测前缀, 并对整个动作块反复调用动作专家。
+"""
+
 import logging
+from typing import NamedTuple
 
 import einops
 import flax.nnx as nnx
@@ -16,8 +22,21 @@ from openpi.shared import array_typing as at
 logger = logging.getLogger("openpi")
 
 
+class ActionContext(NamedTuple):
+    """同一份观测的预处理结果、有效前缀掩码和 Transformer K/V 缓存。
+
+    Euler 和 CM 共用此接口, 动作前向可以避免重复编码图像和指令。
+    """
+
+    observation: _model.Observation
+    prefix_mask: jax.Array
+    kv_cache: _gemma.KVCache
+
+
 def make_attn_mask(input_mask, mask_ar):
     """Adapted from big_vision.
+
+    根据有效 token 与前后可见性构造注意力掩码。
 
     Tokens can attend to valid inputs tokens which have a cumulative mask_ar
     smaller or equal to theirs. This way `mask_ar` bool[?B, N] can be used to
@@ -48,7 +67,10 @@ def make_attn_mask(input_mask, mask_ar):
 def posemb_sincos(
     pos: at.Real[at.Array, " b"], embedding_dim: int, min_period: float, max_period: float
 ) -> at.Float[at.Array, "b {embedding_dim}"]:
-    """Computes sine-cosine positional embedding vectors for scalar positions."""
+    """Computes sine-cosine positional embedding vectors for scalar positions.
+
+    把每个样本的标量噪声时间编码成多尺度正弦、余弦特征。
+    """
     if embedding_dim % 2 != 0:
         raise ValueError(f"embedding_dim ({embedding_dim}) must be divisible by 2")
 
@@ -64,7 +86,13 @@ def posemb_sincos(
 
 
 class Pi0(_model.BaseModel):
+    """组合视觉编码器、语言模型和动作专家, 完成条件动作生成。"""
+
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
+        """按配置建立视觉与语言主干、动作专家及输入输出投影。
+
+        π0.5 的噪声时间通过自适应归一化引入动作专家。
+        """
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
         paligemma_config = _gemma.get_config(config.paligemma_variant)
@@ -106,6 +134,10 @@ class Pi0(_model.BaseModel):
     def embed_prefix(
         self, obs: _model.Observation
     ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
+        """把图像和指令转换成观测 token, 并标出有效视角与非补齐文本。
+
+        UR5e 的实测 TCP 已被编码到指令 token 中。
+        """
         input_mask = []
         ar_mask = []
         tokens = []
@@ -145,6 +177,10 @@ class Pi0(_model.BaseModel):
         at.Bool[at.Array, " s"],
         at.Float[at.Array, "b emb"] | None,
     ]:
+        """将带噪动作块投影成动作 token 并配置噪声时间条件。
+
+        π0.5 通过 adaRMS 使用时间条件。π0 则将时间拼入动作 token, 并另加状态 token。
+        """
         input_mask = []
         ar_mask = []
         tokens = []
@@ -189,6 +225,10 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        """按原流匹配训练目标从真实动作与噪声采样中间状态。
+
+        返回每个动作帧的速度 MSE。目标速度是 noise - actions。
+        """
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -213,6 +253,50 @@ class Pi0(_model.BaseModel):
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
 
+    def prepare_action_context(self, observation: _model.Observation) -> ActionContext:
+        """预处理观测并对前缀做一次自注意力前向。
+
+        返回 ActionContext。同一观测上的 Euler 和 CM 速度预测可以复用该缓存。
+        """
+        observation = _model.preprocess_observation(None, observation, train=False)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = jnp.cumsum(prefix_mask, axis=1) - 1
+        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        return ActionContext(observation, prefix_mask, kv_cache)
+
+    def predict_action_velocity(
+        self, context: ActionContext, noisy_actions: _model.Actions, timestep: jax.Array
+    ) -> _model.Actions:
+        """在给定观测缓存和噪声时间下预测整段动作的流速度。
+
+        返回 [B, H, D]。H 是动作帧数, D 是填充后的模型动作维度。
+        """
+        observation, prefix_mask, kv_cache = context
+        suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
+            observation, noisy_actions, timestep
+        )
+        # 每个动作 token 可以读取有效观测前缀, 动作块内部沿用原先的掩码。
+        suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
+        prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
+        full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
+        assert full_attn_mask.shape == (
+            noisy_actions.shape[0],
+            suffix_tokens.shape[1],
+            prefix_mask.shape[1] + suffix_tokens.shape[1],
+        )
+        positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
+
+        (prefix_out, suffix_out), _ = self.PaliGemma.llm(
+            [None, suffix_tokens],
+            mask=full_attn_mask,
+            positions=positions,
+            kv_cache=kv_cache,
+            adarms_cond=[None, adarms_cond],
+        )
+        assert prefix_out is None
+        return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+
     @override
     def sample_actions(
         self,
@@ -222,57 +306,28 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
-        observation = _model.preprocess_observation(None, observation, train=False)
-        # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
-        # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
-        dt = -1.0 / num_steps
-        batch_size = observation.state.shape[0]
-        if noise is None:
-            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        """原 π0/π0.5 的 Euler 推理入口, 默认调用动作网络 10 次。
 
-        # first fill KV cache with a forward pass of the prefix
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
-        prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
-        positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        无输入噪声时按动作块形状采样高斯噪声。随后建立缓存并积分到 t=0。
+        """
+        if noise is None:
+            batch_size = observation.state.shape[0]
+            noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
+        context = self.prepare_action_context(observation)
+        # t=1 是纯噪声, t=0 是干净动作, 所以积分步长为负。
+        dt = -1.0 / num_steps
+        batch_size = noise.shape[0]
 
         def step(carry):
+            """在当前噪声时间计算一次速度, 并以负步长更新动作和时间。"""
             x_t, time = carry
-            suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
-            )
-            # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
-            # other
-            suffix_attn_mask = make_attn_mask(suffix_mask, suffix_ar_mask)
-            # `prefix_attn_mask` is shape (b, suffix_len, prefix_len) indicating how the suffix tokens can attend to the
-            # prefix tokens
-            prefix_attn_mask = einops.repeat(prefix_mask, "b p -> b s p", s=suffix_tokens.shape[1])
-            # `combined_mask` is shape (b, suffix_len, prefix_len + suffix_len) indicating how the suffix tokens (which
-            # generate the queries) can attend to the full prefix + suffix sequence (which generates the keys and values)
-            full_attn_mask = jnp.concatenate([prefix_attn_mask, suffix_attn_mask], axis=-1)
-            assert full_attn_mask.shape == (
-                batch_size,
-                suffix_tokens.shape[1],
-                prefix_tokens.shape[1] + suffix_tokens.shape[1],
-            )
-            # `positions` is shape (b, suffix_len) indicating the positions of the suffix tokens
-            positions = jnp.sum(prefix_mask, axis=-1)[:, None] + jnp.cumsum(suffix_mask, axis=-1) - 1
-
-            (prefix_out, suffix_out), _ = self.PaliGemma.llm(
-                [None, suffix_tokens],
-                mask=full_attn_mask,
-                positions=positions,
-                kv_cache=kv_cache,
-                adarms_cond=[None, adarms_cond],
-            )
-            assert prefix_out is None
-            v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
-
+            v_t = self.predict_action_velocity(context, x_t, jnp.broadcast_to(time, batch_size))
             return x_t + dt * v_t, time + dt
 
         def cond(carry):
+            """按半步容差判断是否还需要继续积分。"""
             x_t, time = carry
-            # robust to floating-point error
+            # 保留半步容差, 避免浮点误差在 t=0 附近多算一步。
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))

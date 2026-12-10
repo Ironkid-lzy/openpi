@@ -1,7 +1,13 @@
+"""将所选 openpi 策略暴露为 WebSocket 推理服务。
+
+入口根据命令行选项加载标准策略或 UR5e 蒸馏策略。客户端经同一协议请求动作块。
+"""
+
 import dataclasses
 import enum
 import logging
 import socket
+from typing import Literal
 
 import tyro
 
@@ -36,6 +42,17 @@ class Default:
 
 
 @dataclasses.dataclass
+class Ur5eVap:
+    """描述 UR5e 的 teacher 路径、采样方式和可选蒸馏产物。"""
+
+    teacher_checkpoint: str
+    method: Literal["euler", "cm"] = "euler"
+    artifact: str | None = None
+    num_steps: int | None = None
+    weights: Literal["online", "ema"] = "online"
+
+
+@dataclasses.dataclass
 class Args:
     """Arguments for the serve_policy script."""
 
@@ -52,7 +69,7 @@ class Args:
     record: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
-    policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
+    policy: Checkpoint | Default | Ur5eVap = dataclasses.field(default_factory=Default)
 
 
 # Default checkpoints that should be used for each environment.
@@ -77,7 +94,10 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
 
 
 def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) -> _policy.Policy:
-    """Create a default policy for the given environment."""
+    """Create a default policy for the given environment.
+
+    为已有的标准环境选择预设训练配置和 checkpoint。
+    """
     if checkpoint := DEFAULT_CHECKPOINT.get(env):
         return _policy_config.create_trained_policy(
             _config.get_config(checkpoint.config), checkpoint.dir, default_prompt=default_prompt
@@ -86,8 +106,22 @@ def create_default_policy(env: EnvMode, *, default_prompt: str | None = None) ->
 
 
 def create_policy(args: Args) -> _policy.Policy:
-    """Create a policy from the given arguments."""
+    """Create a policy from the given arguments.
+
+    根据子命令选择加载方式。UR5e 可加载原 teacher 或叠加 CM LoRA。
+    """
     match args.policy:
+        case Ur5eVap():
+            from openpi.policies import ur5e_vap_policy
+
+            return ur5e_vap_policy.create_policy(
+                args.policy.teacher_checkpoint,
+                method=args.policy.method,
+                artifact=args.policy.artifact,
+                num_steps=args.policy.num_steps,
+                weights=args.policy.weights,
+                default_prompt=args.default_prompt,
+            )
         case Checkpoint():
             return _policy_config.create_trained_policy(
                 _config.get_config(args.policy.config), args.policy.dir, default_prompt=args.default_prompt
@@ -97,6 +131,7 @@ def create_policy(args: Args) -> _policy.Policy:
 
 
 def main(args: Args) -> None:
+    """构建策略并启动 WebSocket 服务。首个连接消息会发送策略的元数据。"""
     policy = create_policy(args)
     policy_metadata = policy.metadata
 

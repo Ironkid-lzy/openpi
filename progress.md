@@ -1,5 +1,26 @@
 # 实验进度
 
+## 2026-12-10
+
+### UR5e π0.5 CM 蒸馏
+
+- 在 `codex/vap-jitter-repro`（基准 `0e95580`）实现纯 CM 训练、权重重载和 UR5e 推理接口，并补齐中文注释。使用 `teacher_lora_30k_43ep/29999`、原 43 条训练示范及 checkpoint 的归一化统计。训练目标采用末段 Euler，推理采用两次端点预测和中间重加噪。参数、命令和代码入口见 [复现指南](docs/ur5e_vap_reproduction.md)。
+- 本机 Python 3.11.15 / JAX 0.5.3 CPU 通过 32 项测试。正式模型形状追踪确认梯度只覆盖动作专家的 10 个 LoRA 参数叶子。测试日志位于 `~/.local/share/openpi/logs/ur5e-cm-only-2026-12-10.log`。
+- 下一步在服务器上用真实样本短跑并验证重载，再用相同观测和初始噪声比较 8 步 Euler、直接 2 步 Euler 和 2 步 CM。
+
+<details>
+<summary>本地验证命令</summary>
+
+```bash
+JAX_PLATFORMS=cpu HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 uv run --no-sync --offline python -m pytest -q \
+  src/openpi/models/pi0_test.py src/openpi/policies/ur5e_vap_policy_test.py \
+  examples/real_robot/ur5e_vap_client_test.py src/openpi/training/ur5e_distillation_test.py \
+  src/openpi/training/ur5e_cm_test.py src/openpi/transforms_test.py src/openpi/training/data_loader_test.py \
+  -k 'not with_real_dataset and not tokenize_prompt and not tokenize_no_prompt'
+```
+
+</details>
+
 ## 2026-12-08
 
 ### openpi 环境配置完成（2026-12-08）
