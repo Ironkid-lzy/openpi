@@ -1,3 +1,8 @@
+"""将模型和训练时的数据变换组装成部署用 Policy。
+
+标准 checkpoint 和装配好的 CM 模型共用相同的包装逻辑。
+"""
+
 import logging
 import os
 import pathlib
@@ -25,6 +30,8 @@ def create_trained_policy(
 ) -> _policy.Policy:
     """Create a policy from a trained checkpoint.
 
+    标准 checkpoint 的加载入口。CM 入口则先装配 LoRA, 再复用相同的数据变换。
+
     Args:
         train_config: The training config to use to create the model.
         checkpoint_dir: The directory to load the model from.
@@ -42,7 +49,6 @@ def create_trained_policy(
         The function automatically detects whether the model is PyTorch-based by checking for the
         presence of "model.safensors" in the checkpoint directory.
     """
-    repack_transforms = repack_transforms or transforms.Group()
     checkpoint_dir = download.maybe_download(str(checkpoint_dir))
 
     # Check if this is a PyTorch model by looking for model.safetensors
@@ -72,6 +78,36 @@ def create_trained_policy(
         except ImportError:
             pytorch_device = "cpu"
 
+    return create_policy_from_model(
+        model,
+        data_config,
+        norm_stats,
+        repack_transforms=repack_transforms,
+        sample_kwargs=sample_kwargs,
+        default_prompt=default_prompt,
+        metadata=train_config.policy_metadata,
+        is_pytorch=is_pytorch,
+        pytorch_device=pytorch_device if is_pytorch else None,
+    )
+
+
+def create_policy_from_model(
+    model: _model.BaseModel,
+    data_config: _config.DataConfig,
+    norm_stats: dict[str, transforms.NormStats],
+    *,
+    repack_transforms: transforms.Group | None = None,
+    sample_kwargs: dict[str, Any] | None = None,
+    default_prompt: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    is_pytorch: bool = False,
+    pytorch_device: str | None = None,
+) -> _policy.Policy:
+    """给已经加载的模型接上标准输入和输出变换。
+
+    推理前依次处理字段、提示词、归一化与模型输入。推理后反归一化并恢复物理动作。
+    """
+    repack_transforms = repack_transforms or transforms.Group()
     return _policy.Policy(
         model,
         transforms=[
@@ -88,7 +124,7 @@ def create_trained_policy(
             *repack_transforms.outputs,
         ],
         sample_kwargs=sample_kwargs,
-        metadata=train_config.policy_metadata,
+        metadata=metadata,
         is_pytorch=is_pytorch,
-        pytorch_device=pytorch_device if is_pytorch else None,
+        pytorch_device=pytorch_device,
     )
