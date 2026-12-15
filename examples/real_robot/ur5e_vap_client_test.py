@@ -40,3 +40,29 @@ def test_ur5e_client_rejects_invalid_commands(actions):
     client = ur5e_vap_client.UR5eVapClient(_MockPolicy(actions))
     with pytest.raises(ValueError, match="invalid UR5e action"):
         client.predict_chunk(np.zeros((2, 2, 3), dtype=np.uint8), np.zeros(6), 1.0)
+
+
+def test_pair_single_request():
+    raw = np.ones((10, 7), dtype=np.float32)
+    smooth = raw.copy()
+    smooth[1, 0] += 0.01
+    calls = []
+
+    class Service:
+        def infer(self, obs):
+            calls.append(obs)
+            return {"actions": smooth, "raw_actions": raw, "policy_timing": {"liespline_ms": 7.0}}
+
+    client = ur5e_vap_client.UR5eVapClient(Service())
+    inputs = (np.zeros((2, 2, 3), np.uint8), np.zeros(6), 1.0)
+    pair = client.predict_pair(*inputs)
+    assert len(calls) == 1
+    np.testing.assert_array_equal(pair.raw_actions, raw)
+    np.testing.assert_array_equal(pair.actions, smooth)
+    assert pair.liespline_ms == 7
+    np.testing.assert_array_equal(client.predict_chunk(*inputs), smooth)
+    smooth[0, 6] = 4
+    with pytest.raises(ValueError, match="gripper"):
+        client.predict_pair(*inputs)
+    with pytest.raises(ValueError, match="liespline"):
+        ur5e_vap_client.UR5eVapClient(_MockPolicy(raw)).predict_pair(*inputs)

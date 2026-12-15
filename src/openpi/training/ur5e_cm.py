@@ -1,4 +1,4 @@
-"""实现 VAP 末段 Euler 纯 CM 的训练目标和两步采样。
+"""实现纯 CM 和样条端点 CM 的训练目标和两步采样。
 
 冻结 teacher 负责相邻区间积分, EMA student 负责生成监督端点, 在线 student 是唯一更新梯度的分支。
 """
@@ -14,6 +14,7 @@ from openpi.models import pi0
 from openpi.shared import array_typing as at
 from openpi.shared import nnx_utils
 from openpi.training import optimizer
+from openpi.training import ur5e_spline
 
 GRID_STEPS = 32
 HUBER_C = 0.03
@@ -69,20 +70,54 @@ def _endpoint(x: jax.Array, t: jax.Array, velocity: jax.Array) -> jax.Array:
 
 
 def _ema_endpoint(predict_velocity: PredictVelocity, x_s: jax.Array, t: jax.Array, s: jax.Array) -> jax.Array:
-    """用 EMA 权重把 teacher 给出的 x_s 映射为干净端点。
+    return endpoint_target(lambda x, time: _endpoint(x, time, predict_velocity(x, time)), x_s, t, s)
 
-    s=0 时端点就是输入 x_s, 可省去整批的 EMA 前向。
-    """
+
+def endpoint_target(predict, x_s, t, s, *, project=None):
+    x_s = jax.lax.stop_gradient(x_s)
     terminal = s == 0
+    boundary = x_s
+    if project is not None:
+        boundary = jax.lax.cond(jnp.any(terminal), lambda: project(x_s, terminal), lambda: x_s)
 
-    def predict() -> jax.Array:
-        # F(x, 0) 是恒等映射。EMA 与 teacher 一样只查询正时间。
-        """为正噪声时间预测端点, 并将同批 s=0 项还原为 x_s。"""
-        velocity = predict_velocity(x_s, jnp.where(terminal, t, s))
-        predicted = _endpoint(x_s, s, velocity)
-        return jnp.where(terminal[:, None, None], x_s, predicted)
+    def positive():
+        predicted = predict(x_s, jnp.where(terminal, t, s))
+        return jnp.where(terminal[:, None, None], boundary, predicted)
 
-    return jax.lax.cond(jnp.all(terminal), lambda: x_s, predict)
+    return jax.lax.stop_gradient(jax.lax.cond(jnp.all(terminal), lambda: boundary, positive))
+
+
+def spline_params(backbone, lora):
+    """Independent, trainable temporal pooling and SFT-initialized pose readout."""
+    if (backbone.action_horizon, backbone.action_dim) != (10, 32):
+        raise ValueError("Spline CM requires [B,10,32]")
+    proj = backbone.action_out_proj
+
+    def param(value):
+        return nnx.Param(jnp.asarray(value, jnp.float32)).to_state()
+
+    return nnx.State(
+        {
+            "lora": lora.raw_mapping,
+            "head": {
+                "pool": param(ur5e_spline.POOL),
+                "kernel": param(proj.kernel.value[:, :6]),
+                "bias": param(proj.bias.value[:6]),
+            },
+        }
+    )
+
+
+def spline_endpoint(model, head, geometry, state, context, x, t):
+    hidden = model.action_features(context, x, t)
+    velocity = model.action_out_proj(hidden)
+    auxiliary = _endpoint(x[..., 6:], t, velocity[..., 6:])
+    # Pool the noisy skip and hidden features with the same time map.
+    pool = head["pool"].value
+    features = pool @ hidden.astype(jnp.float32)
+    readout = features @ head["kernel"].value + pool.sum(-1, keepdims=True) * head["bias"].value
+    slots = _endpoint(pool @ x[..., :6], t, readout)
+    return geometry.endpoint(state, slots, auxiliary, mass=pool.sum(-1, keepdims=True))
 
 
 def consistency_loss(endpoint: jax.Array, target: jax.Array, t: jax.Array, s: jax.Array) -> jax.Array:
@@ -95,7 +130,7 @@ def consistency_loss(endpoint: jax.Array, target: jax.Array, t: jax.Array, s: ja
     return jnp.mean(penalty / (t - s)[:, None, None])
 
 
-def make_loss_and_grad(graph: nnx.GraphDef) -> Callable:
+def make_loss_and_grad(graph: nnx.GraphDef, *, geometry: ur5e_spline.Geometry | None = None) -> Callable:
     """创建 JIT 编译的单微批损失与梯度函数。"""
 
     def loss(
@@ -112,8 +147,8 @@ def make_loss_and_grad(graph: nnx.GraphDef) -> Callable:
         """
         frozen, teacher_lora = fixed
         teacher = nnx.merge(graph, frozen, teacher_lora)
-        ema_model = nnx.merge(graph, frozen, ema)
-        student = nnx.merge(graph, frozen, online)
+        ema_model = nnx.merge(graph, frozen, ema if geometry is None else ema["lora"])
+        student = nnx.merge(graph, frozen, online if geometry is None else online["lora"])
 
         # 三者只在动作专家 LoRA 有差别。图像和指令的 KV cache 可以共用。
         context = teacher.prepare_action_context(observation)
@@ -126,6 +161,17 @@ def make_loss_and_grad(graph: nnx.GraphDef) -> Callable:
         x_t = (1.0 - t_action) * actions.astype(jnp.float32) + t_action * noise
 
         x_s = teacher_step(lambda x, time: teacher.predict_action_velocity(context, x, time), x_t, t, s)
+        if geometry is not None:
+            state = observation.state
+            target = endpoint_target(
+                lambda x, time: spline_endpoint(ema_model, ema["head"], geometry, state, context, x, time),
+                x_s,
+                t,
+                s,
+                project=lambda x, mask: geometry.project(state, x, mask),
+            )
+            prediction = spline_endpoint(student, online["head"], geometry, state, context, x_t, t)
+            return consistency_loss(prediction, target, t, s)
         target = _ema_endpoint(lambda x, time: ema_model.predict_action_velocity(context, x, time), x_s, t, s)
         student_velocity = student.predict_action_velocity(context, x_t, t)
         return consistency_loss(_endpoint(x_t, t, student_velocity), target, t, s)
@@ -139,23 +185,30 @@ def sample_consistency(predict_velocity: PredictVelocity, noise: jax.Array, reno
 
     两次前向都操作整个 [B, H, D] 动作块。
     """
+    return sample_endpoints(lambda x, t: _endpoint(x, t, predict_velocity(x, t)), noise, renoise)[1]
+
+
+def sample_endpoints(predict, noise, renoise):
+    """Return both decoded endpoints for paired evaluation."""
     first, second = SAMPLING_SIGMAS
     batch_size = noise.shape[0]
     t = jnp.full((batch_size,), first, dtype=jnp.float32)
-    a_hat = _endpoint(noise, t, predict_velocity(noise, t))
+    a_hat = predict(noise, t)
 
     # 用独立高斯噪声把第一次的动作预测送回 t=0.5 再预测一次。
     x_s = (1.0 - second) * a_hat + second * renoise
     s = jnp.full((batch_size,), second, dtype=jnp.float32)
-    return _endpoint(x_s, s, predict_velocity(x_s, s))
+    return a_hat, predict(x_s, s)
 
 
 class ConsistencyPolicyModel(nnx.Module):
     """在 π0.5 backbone 上提供 VAP 两步动作采样入口。"""
 
-    def __init__(self, backbone: pi0.Pi0):
+    def __init__(self, backbone: pi0.Pi0, *, head=None, geometry=None):
         """接收已经叠加相应 LoRA 的主干, 作为两步 CM 的速度预测器。"""
         self.backbone = backbone
+        self.head = head
+        self.geometry = geometry
 
     @property
     def action_horizon(self) -> int:
@@ -174,7 +227,8 @@ class ConsistencyPolicyModel(nnx.Module):
         *,
         noise: jax.Array | None = None,
         renoise: jax.Array | None = None,
-    ) -> jax.Array:
+        return_both: bool = False,
+    ) -> jax.Array | tuple[jax.Array, jax.Array]:
         """编码观测一次, 然后用同一个缓存运行两步 CM。
 
         可显式传入初始噪声和第二次噪声。它们都应为 [B, H, D], 用于复现配对推理。
@@ -189,19 +243,26 @@ class ConsistencyPolicyModel(nnx.Module):
         if noise.shape != shape or renoise.shape != shape:
             raise ValueError(f"CM noise and renoise must both have shape {shape}.")
         context = self.backbone.prepare_action_context(observation)
-        return sample_consistency(
-            lambda x, t: self.backbone.predict_action_velocity(context, x, t),
-            noise.astype(jnp.float32),
-            renoise.astype(jnp.float32),
-        )
+
+        def predict(x, t):
+            if self.geometry is None:
+                return _endpoint(x, t, self.backbone.predict_action_velocity(context, x, t))
+            return spline_endpoint(self.backbone, self.head, self.geometry, observation.state, context, x, t)
+
+        endpoints = sample_endpoints(predict, noise.astype(jnp.float32), renoise.astype(jnp.float32))
+        return endpoints if return_both else endpoints[1]
 
 
-def make_inference_model(backbone: pi0.Pi0, weights: at.Params) -> ConsistencyPolicyModel:
-    """严格核对 LoRA 参数名、形状和精度, 再装配成独立 CM 推理模型。
-
-    原 backbone 对象继续保留 teacher 权重。
-    """
+def make_inference_model(
+    backbone: pi0.Pi0, weights: at.Params, *, geometry: ur5e_spline.Geometry | None = None
+) -> ConsistencyPolicyModel:
+    """Validate the complete trainable tree before attaching it to the frozen backbone."""
     graph, student, frozen = split_backbone(backbone)
+    if geometry is not None:
+        student = spline_params(backbone, student)
     at.check_pytree_equality(expected=student.to_pure_dict(), got=weights, check_shapes=True, check_dtypes=True)
     student.replace_by_pure_dict(weights)
-    return ConsistencyPolicyModel(nnx.merge(graph, frozen, student))
+    if geometry is None:
+        return ConsistencyPolicyModel(nnx.merge(graph, frozen, student))
+    head = nnx.Dict(**{k: nnx.Param(v.value) for k, v in student["head"].items()})
+    return ConsistencyPolicyModel(nnx.merge(graph, frozen, student["lora"]), head=head, geometry=geometry)

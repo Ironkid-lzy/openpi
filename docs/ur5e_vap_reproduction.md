@@ -2,6 +2,8 @@
 
 本项目用**纯 CM 蒸馏**复现 VAP 少步动作生成的抖动。CM 从已完成 30,000 步 SFT 的 `pi05_ur5e_single_camera_lora_teacher` 权重 `29999` 初始化，沿用原 43 条训练示范和 checkpoint 中的归一化统计。episode `0, 10, 20, 30, 40` 留给后续评测。训练时只取完整 10 帧动作块，避开 LeRobot 的补齐帧。
 
+完成三组基线的配对评估后，可按 [LieSpline-DP 的四种迁移方案](ur5e_liespline_cm.md) 设计后续消融实验。
+
 ## 从哪个文件开始读
 
 **读训练**时，先从 `main()` 看配置和参数分组，再看 CM 怎样构造目标和损失。最后看 `run_training()` 如何累计梯度、更新参数和保存结果。
@@ -58,20 +60,92 @@ uv run --no-sync python scripts/train_ur5e_cm.py \
 
 运行配置写入 `run.json`，每次更新的损失和梯度范数写入 `train.jsonl`。每个步数目录带有 `manifest.json`、`online/` 和 `ema/`。加载时核对 teacher 参数和归一化文件的 SHA-256，同一 checkpoint 移到另一台机器仍可核对。推理默认加载 `online/`。训练入口当前每次从原 teacher 重新初始化。
 
-## 加载和客户端接入
+## 方案一部署与多次实验
 
-复现实验在相同的观测和初始噪声下比较三组动作输出。原 teacher 的 8 步 Euler 为基准，直接 2 步 Euler 用来衡量减步的影响，2 步 CM 用来比较相同推理预算下蒸馏的效果。下列命令演示部署加载方式，单次启动其中一个服务。
+每次在仓库根目录选择一条服务命令。将 `SFT` 和 `CM` 指向实际步数目录，1500 是计划保存点。本地验证没有生成真实 CM 权重。
 
 ```bash
-uv run --no-sync python scripts/serve_policy.py policy:ur5e-vap \
-  --policy.teacher-checkpoint "$UR5E_TEACHER" --policy.method euler
+export SFT="$PWD/checkpoints/pi05_ur5e_single_camera_lora_teacher/teacher_lora_30k_43ep/29999"
+export CM="$HOME/openpi_runs/ur5e-vap/cm/1500"
 
-uv run --no-sync python scripts/serve_policy.py policy:ur5e-vap \
-  --policy.teacher-checkpoint "$UR5E_TEACHER" --policy.method euler --policy.num-steps 2
+# ① π0.5 SFT teacher，默认 8 步 Euler
+uv run --no-sync python scripts/serve_policy.py policy:ur5e-sft-teacher \
+  --policy.checkpoint "$SFT"
 
-uv run --no-sync python scripts/serve_policy.py policy:ur5e-vap \
-  --policy.teacher-checkpoint "$UR5E_TEACHER" --policy.method cm \
-  --policy.artifact "$UR5E_RUNS/cm/1500"
+# ② 两步 CM student，原始动作
+uv run --no-sync python scripts/serve_policy.py policy:ur5e-cm-student \
+  --policy.checkpoint "$CM"
+
+# ③ 同一 CM student，采样后用 LieSpline-DP 在 SE(3) 上平滑
+uv run --no-sync python scripts/serve_policy.py policy:ur5e-cm-student \
+  --policy.checkpoint "$CM" --policy.postprocess liespline-dp-se3-smoothing
 ```
 
+**权重路径**　CM 步数目录只保存动作专家 LoRA 和清单。服务从 `manifest.json` 的 `teacher_checkpoint` 读取 SFT 主干和归一化统计，校验哈希后装配 student。推理只执行两步 CM。若换机后记录的路径失效，在两条 student 命令末尾加 `--policy.sft-backbone "$SFT"`。两组均默认加载 online，使用 EMA 时都加 `--policy.weights ema`。
+
+**多次部署**　三组都调用 `predict_chunk` 即可。可以随机安排各组试次，记录模型、后处理、起始场景、成功次数和总次数。当前 JAX 策略从固定种子 0 启动，每次请求推进随机状态。若要让采样噪声随试次变化，保持服务运行并连续请求。每轮重启服务会重复相同的随机序列。
+
 原 UR5e 控制程序导入 `UR5eVapClient` 后，用 `UR5eVapClient.connect(host, port)` 连接服务。每次调用 `client.predict_chunk(rgb, tcp, gripper_q, prompt=task)`。图像为现有相机的 HWC uint8 RGB，TCP 为 UR 基座系 `[xyz 米, rotvec 弧度]`，夹爪开度沿用采集单位。返回的 10 帧绝对动作交还原控制程序，由原程序决定取哪些帧、何时执行以及怎样处理硬件限制。具体相机字段和控制周期在实机阶段核对。
+
+原 VAP 减步实验仍可在第一条命令末尾加 `--policy.num-steps 2`，用同一 SFT teacher 直接做两步 Euler。也可以加相同的后处理参数做消融。旧版 `policy:ur5e-vap` 命令继续可用。
+
+### 可选的单块配对分析
+
+若要单独量化样条改变了多少动作，在第三组服务上用下面的 `predict_pair` 替代一次 `predict_chunk`。同一请求返回处理前后的动作，不会重复采样。正常多次部署无需调用这个接口。
+
+```python
+import numpy as np
+from examples.real_robot.ur5e_vap_client import UR5eVapClient
+
+client = UR5eVapClient.connect(host, 8000)
+pair = client.predict_pair(rgb, tcp, gripper_q, prompt=task)
+np.savez(
+    f"episode_{episode}_frame_{frame}_trial_{trial}.npz",
+    episode=episode, frame=frame, tcp=tcp, gripper_q=gripper_q,
+    cm=pair.raw_actions, cm_liespline=pair.actions, liespline_ms=pair.liespline_ms,
+)
+```
+
+[策略包装器](../src/openpi/policies/ur5e_vap_policy.py) 在模型前保留实测 TCP，等原策略完成反归一化和绝对位姿还原后调用 [smooth_chunk](../src/openpi/policies/ur5e_liespline.py)。两份动作均为 UR 基座系 `[10,7]`，单位为米、弧度和采集夹爪单位。每块独立拟合，15 Hz 的十个目标保持原顺序，不插入锚点。夹爪逐帧复制，末帧完整保留。旋转向量跨越 π 时可能换符号，按相对旋转计算角度。无效输入或求解失败直接报错，不自动改发原始动作。客户端在未开启样条时调用 `predict_pair` 会报错。
+
+服务元数据 `model_role` 标明 `sft-teacher` 或 `cm-student`，`postprocess` 标明 `none` 或 `liespline-dp-se3-smoothing`。`method` 与 `action_network_calls` 保留采样方式及调用次数，启用样条时另有 `action_hz=15`。响应的 `policy_timing.liespline_ms` 只计后处理，`server_timing.infer_ms` 含整个策略调用。部署时还需在客户端计入通信耗时。合成基准可用 `uv run --no-sync --offline python scripts/benchmark_ur5e_liespline.py` 重跑，结果和局限见 [进度](../progress.md)。
+
+## 方案三训练、重载与独立部署
+
+方案三使用原 SFT 主干和独立训练的控制点头、动作专家 LoRA。只需 SFT checkpoint 和方案三步数目录，无需纯 CM 权重。原命令不加 `--method` 仍训练纯 CM。请先按上文“训练命令”设置五个环境变量，确认数据和缓存指向服务器上的实际目录。
+
+### 先验证训练链路
+
+从仓库根目录运行。输出目录须为新路径。短跑检查训练与落盘，不用于部署实验。
+
+```bash
+uv run --no-sync python scripts/train_ur5e_cm.py --method spline-cm \
+  --teacher-checkpoint "$UR5E_TEACHER" --output-dir "$UR5E_RUNS/spline-smoke" \
+  --max-updates 3 --effective-batch-size 2 --seed 42
+
+uv run --no-sync python scripts/verify_ur5e_spline_cm.py \
+  --teacher-checkpoint "$UR5E_TEACHER" --checkpoint "$UR5E_RUNS/spline-smoke/3"
+```
+
+检查 `train.jsonl` 的 loss、grad_norm 和步数。验证脚本读取训练划分中的一个完整窗口，检查 online、EMA 参数与同种子两次端点均有限，每个端点形状应为 `(1,10,32)`。短跑随机抽格，可能未抽中末段，末段及混合批见[定向测试](../src/openpi/training/ur5e_spline_test.py)。此验证不评估动作精度。
+
+### 正式训练与部署
+
+正式训练从原 SFT 重新初始化。首轮沿用纯 CM 的 1500 次更新、有效批量 128，每 500 次保存。下方 1500 是计划步数，按实际产物替换。
+
+```bash
+uv run --no-sync python scripts/train_ur5e_cm.py --method spline-cm \
+  --teacher-checkpoint "$UR5E_TEACHER" --output-dir "$UR5E_RUNS/spline-cm" \
+  --max-updates 1500 --effective-batch-size 128 --seed 42
+
+export SPLINE_CM="$UR5E_RUNS/spline-cm/1500"
+uv run --no-sync python scripts/verify_ur5e_spline_cm.py \
+  --teacher-checkpoint "$UR5E_TEACHER" --checkpoint "$SPLINE_CM"
+
+uv run --no-sync python scripts/serve_policy.py policy:ur5e-spline-cm-student \
+  --policy.checkpoint "$SPLINE_CM" --policy.weights online
+```
+
+搬迁后加 `--policy.sft-backbone "$UR5E_TEACHER"`。换 EMA 时将 `online` 改为 `ema`。服务自动核对 v2 清单、几何表示、SFT 参数和统计文件 SHA-256，以及所选权重的参数树、形状与精度。纯 CM v1 和方案三 v2 不能互换。方案三入口不接受方案一后处理选项。
+
+按模型分组单独启动服务。方案三元数据应为 `model_role=spline-cm-student`、`method=spline-cm`、`action_network_calls=2`、`action_hz=15`、`postprocess=none`。原客户端继续调用 `predict_chunk`，得到基座系绝对目标 `[10,7]`。仅方案一提供 `predict_pair`。两次解码的离线对照见[方案三实现](ur5e_liespline_cm.md#方案三实现记录)。

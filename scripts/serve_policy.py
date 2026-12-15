@@ -42,13 +42,46 @@ class Default:
 
 
 @dataclasses.dataclass
+class Ur5eSftTeacher:
+    """UR5e π0.5 SFT teacher, 默认使用 8 步 Euler 采样。"""
+
+    checkpoint: str
+    num_steps: int = 8
+    postprocess: Literal["none", "liespline-dp-se3-smoothing"] = "none"
+
+
+@dataclasses.dataclass
+class Ur5eCmStudent:
+    """UR5e 两步 CM student, 从蒸馏产物的清单定位 SFT 主干。"""
+
+    # CM step directory containing manifest.json, online/ and ema/.
+    checkpoint: str
+    # Override the recorded SFT backbone path after moving checkpoints.
+    sft_backbone: str | None = None
+    weights: Literal["online", "ema"] = "online"
+    # Smooth physical TCP poses in SE(3) after sampling and unnormalization.
+    postprocess: Literal["none", "liespline-dp-se3-smoothing"] = "none"
+
+
+@dataclasses.dataclass
+class Ur5eSplineCmStudent:
+    """UR5e 两步样条端点 CM student。"""
+
+    checkpoint: str
+    sft_backbone: str | None = None
+    weights: Literal["online", "ema"] = "online"
+
+
+@dataclasses.dataclass
 class Ur5eVap:
-    """描述 UR5e 的 teacher 路径、采样方式和可选蒸馏产物。"""
+    """兼容旧版 UR5e VAP 命令。"""
 
     teacher_checkpoint: str
     method: Literal["euler", "cm"] = "euler"
     artifact: str | None = None
     num_steps: int | None = None
+    # Fit the physical TCP chunk and return raw_actions alongside actions.
+    liespline: bool = False
     weights: Literal["online", "ema"] = "online"
 
 
@@ -69,7 +102,9 @@ class Args:
     record: bool = False
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
-    policy: Checkpoint | Default | Ur5eVap = dataclasses.field(default_factory=Default)
+    policy: Checkpoint | Default | Ur5eSftTeacher | Ur5eCmStudent | Ur5eSplineCmStudent | Ur5eVap = dataclasses.field(
+        default_factory=Default
+    )
 
 
 # Default checkpoints that should be used for each environment.
@@ -111,6 +146,27 @@ def create_policy(args: Args) -> _policy.Policy:
     根据子命令选择加载方式。UR5e 可加载原 teacher 或叠加 CM LoRA。
     """
     match args.policy:
+        case Ur5eSftTeacher() as teacher:
+            from openpi.policies import ur5e_vap_policy
+
+            return ur5e_vap_policy.create_policy(
+                teacher.checkpoint,
+                method="euler",
+                num_steps=teacher.num_steps,
+                liespline=teacher.postprocess == "liespline-dp-se3-smoothing",
+                default_prompt=args.default_prompt,
+            )
+        case (Ur5eCmStudent() | Ur5eSplineCmStudent()) as student:
+            from openpi.policies import ur5e_vap_policy
+
+            return ur5e_vap_policy.create_policy(
+                student.sft_backbone,
+                method="spline-cm" if isinstance(student, Ur5eSplineCmStudent) else "cm",
+                artifact=student.checkpoint,
+                weights=student.weights,
+                liespline=isinstance(student, Ur5eCmStudent) and student.postprocess == "liespline-dp-se3-smoothing",
+                default_prompt=args.default_prompt,
+            )
         case Ur5eVap():
             from openpi.policies import ur5e_vap_policy
 
@@ -120,6 +176,7 @@ def create_policy(args: Args) -> _policy.Policy:
                 artifact=args.policy.artifact,
                 num_steps=args.policy.num_steps,
                 weights=args.policy.weights,
+                liespline=args.policy.liespline,
                 default_prompt=args.default_prompt,
             )
         case Checkpoint():

@@ -272,6 +272,10 @@ class Pi0(_model.BaseModel):
 
         返回 [B, H, D]。H 是动作帧数, D 是填充后的模型动作维度。
         """
+        return self.action_out_proj(self.action_features(context, noisy_actions, timestep))
+
+    def action_features(self, context: ActionContext, noisy_actions: _model.Actions, timestep: jax.Array) -> jax.Array:
+        """Share one action-expert forward between velocity and control heads."""
         observation, prefix_mask, kv_cache = context
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
             observation, noisy_actions, timestep
@@ -295,7 +299,7 @@ class Pi0(_model.BaseModel):
             adarms_cond=[None, adarms_cond],
         )
         assert prefix_out is None
-        return self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        return suffix_out[:, -self.action_horizon :]
 
     @override
     def sample_actions(

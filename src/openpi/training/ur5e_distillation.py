@@ -30,6 +30,32 @@ from openpi.training import data_loader
 TEACHER_CONFIG = "pi05_ur5e_single_camera_lora_teacher"
 TEACHER_STEPS = 8
 ARTIFACT_VERSION = 1
+SPLINE_FORMAT = {
+    "version": 2,
+    "method": "spline-cm",
+    "representation": {
+        "name": "ur5e-local-se3-v1",
+        "horizon": 10,
+        "dim": 32,
+        "hz": 15,
+        "degree": 3,
+        "stride": 2,
+        "anchor_phase": 3,
+        "slots": [3, 4, 5],
+        "boundary": "lie-lsq-final-euler",
+        "head": "pooled-skip-sft-pose-v1",
+        "normalization": "teacher-quantiles",
+        "sampling_sigmas": [1.0, 0.5],
+    },
+}
+
+
+def artifact_format(method):
+    if method == "cm":
+        return {"version": ARTIFACT_VERSION, "method": "cm"}
+    if method == "spline-cm":
+        return SPLINE_FORMAT
+    raise ValueError(f"Unknown CM method {method!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -177,15 +203,15 @@ def save_artifact(output_dir: Path, step: int, manifest: dict, params: nnx.State
     return destination
 
 
-def load_artifact(teacher: Teacher, path: Path | str, *, weights: str = "online") -> dict:
+def load_artifact(teacher: Teacher, path: Path | str, *, weights: str = "online", method: str = "cm") -> dict:
     """验证 CM 产物、原 teacher 与归一化统计后读取在线或 EMA LoRA。
 
     返回原样键名的参数字典并一次搬到 JAX 设备。组装模型时再核对参数树的形状和精度。
     """
     path = Path(path).expanduser().resolve(strict=True)
     manifest = json.loads((path / "manifest.json").read_text())
-    if manifest.get("version") != ARTIFACT_VERSION or manifest.get("method") != "cm":
-        raise ValueError(f"Expected a CM artifact with version {ARTIFACT_VERSION}: {path}")
+    if any(manifest.get(key) != value for key, value in artifact_format(method).items()):
+        raise ValueError(f"Expected a CM artifact with matching method and representation ({method}): {path}")
     if manifest.get("teacher") != teacher.identity or manifest.get("teacher_steps") != TEACHER_STEPS:
         raise ValueError(f"Artifact was trained with different teacher weights, config, or statistics: {path}")
     if weights not in ("online", "ema"):
@@ -222,7 +248,9 @@ def make_optimizer_step(optimizer: optax.GradientTransformation, batch_size: int
     return step
 
 
-def run_training(*, teacher, args, params, frozen, optimizer, loss_and_grad, recipe, save_interval, ema_decay) -> None:
+def run_training(
+    *, teacher, args, params, frozen, optimizer, loss_and_grad, recipe, save_interval, ema_decay, method="cm"
+) -> None:
     """按优化器更新次数执行训练并写入 run.json、train.jsonl 和步数目录。
 
     params 是唯一交给优化器更新的参数树。frozen 提供 CM 前向所需的冻结底座和 teacher LoRA。
@@ -230,8 +258,7 @@ def run_training(*, teacher, args, params, frozen, optimizer, loss_and_grad, rec
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=False)
     manifest = {
-        "version": ARTIFACT_VERSION,
-        "method": "cm",
+        **artifact_format(method),
         "teacher": teacher.identity,
         "teacher_checkpoint": str(teacher.path),
         "teacher_steps": TEACHER_STEPS,

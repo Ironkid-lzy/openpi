@@ -3,11 +3,28 @@
 本文件负责组装观测和验证模型返回的绝对目标。命令何时下发由原控制程序负责。
 """
 
+from typing import NamedTuple
+
 import numpy as np
 from openpi_client import base_policy
 from openpi_client import websocket_client_policy
 
 DEFAULT_PROMPT = "Put the yellow cube on the table into the white plate."
+
+
+class ChunkPair(NamedTuple):
+    """同一次推理的原始动作、拟合动作和服务端拟合耗时。"""
+
+    raw_actions: np.ndarray
+    actions: np.ndarray
+    liespline_ms: float
+
+
+def _validated_chunk(value) -> np.ndarray:
+    actions = np.asarray(value, dtype=np.float32)
+    if actions.shape != (10, 7) or not np.isfinite(actions).all():
+        raise ValueError("Policy returned an invalid UR5e action chunk; expected finite [10, 7]")
+    return actions
 
 
 class UR5eVapClient:
@@ -29,6 +46,22 @@ class UR5eVapClient:
 
         输入 TCP 是 UR 基座系的米和旋转向量弧度。返回 [10, 7] 的绝对 TCP 与夹爪目标。
         """
+        return _validated_chunk(self._request(rgb, tcp, gripper_q, prompt)["actions"])
+
+    def predict_pair(
+        self, rgb: np.ndarray, tcp: np.ndarray, gripper_q: float, *, prompt: str = DEFAULT_PROMPT
+    ) -> ChunkPair:
+        """一次请求取回同一块的两个版本, 仅用于启用 LieSpline 的服务。"""
+        response = self._request(rgb, tcp, gripper_q, prompt)
+        if "raw_actions" not in response:
+            raise ValueError("Paired output requires --policy.postprocess liespline-dp-se3-smoothing on the server")
+        raw = _validated_chunk(response["raw_actions"])
+        actions = _validated_chunk(response["actions"])
+        if not np.array_equal(raw[:, 6], actions[:, 6]) or not np.array_equal(raw[-1], actions[-1]):
+            raise ValueError("LieSpline changed gripper commands or the terminal target")
+        return ChunkPair(raw, actions, float(response["policy_timing"]["liespline_ms"]))
+
+    def _request(self, rgb, tcp, gripper_q, prompt):
         rgb = np.asarray(rgb)
         tcp = np.asarray(tcp, dtype=np.float32)
         if rgb.ndim != 3 or rgb.shape[2] != 3 or min(rgb.shape[:2]) == 0 or rgb.dtype != np.uint8:
@@ -43,7 +76,4 @@ class UR5eVapClient:
             "observation/state": np.concatenate([tcp, np.asarray([gripper_q], dtype=np.float32)]),
             "prompt": prompt,
         }
-        actions = np.asarray(self._policy.infer(observation)["actions"], dtype=np.float32)
-        if actions.shape != (10, 7) or not np.isfinite(actions).all():
-            raise ValueError("Policy returned an invalid UR5e action chunk; expected finite [10, 7]")
-        return actions
+        return self._policy.infer(observation)
