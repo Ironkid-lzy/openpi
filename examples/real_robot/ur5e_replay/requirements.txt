@@ -1,0 +1,11 @@
+# Simulation process only. Keep separate from the OpenPI inference environment.
+mujoco==3.2.3
+robosuite==1.5.1
+numba==0.61.2
+numpy==1.26.4
+scipy==1.14.1
+opencv-python==4.10.0.84
+pillow==12.3.0
+imageio==2.37.4
+imageio-ffmpeg==0.6.0
+PyOpenGL==3.1.10
