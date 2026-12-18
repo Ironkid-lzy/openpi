@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UR5e 动作回放</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:1460px;padding:2vw;background:#0c1119;color:#edf3fc;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+header,nav{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+h1{font-size:23px;margin:0}small{color:#a3b4c6}strong{color:#65e3d0}
+main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:20px}
+video{display:block;width:100%;background:#101720;aspect-ratio:1.8}
+button,select{font:inherit;color:inherit;background:#1d2a3b;border:1px solid #324356;border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover,button:focus-visible,button[aria-current=true]{background:#23464c;border-color:#65e3d0}
+nav{margin-top:12px}output{margin-left:auto;color:#65e3d0}
+aside{display:flex;flex-direction:column;gap:10px;min-height:0}
+#events{overflow:auto;height:0;flex:1;min-height:260px}
+#events button{background-color:transparent;display:flex;justify-content:space-between;width:100%;margin-bottom:5px;text-align:left}
+#events span{color:#ffb66e}
+svg{display:block;width:100%;height:52px;background:#131d29;cursor:crosshair;margin:5px 0 10px}
+p{margin:0;color:#adbdce}
+@media(max-width:900px){main{grid-template-columns:1fr}#events{max-height:320px}}
+</style>
+<header><h1>UR5e 动作回放</h1><strong id="episode"></strong><small id="stats"></small></header>
+<main>
+<section>
+<video muted playsinline src="replay.mp4" preload="auto"></video>
+<nav>
+<button id="play">播放</button><button id="prev">← 上一帧</button><button id="next">下一帧 →</button>
+<select id="speed" aria-label="播放速度"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1×</option></select>
+<output></output>
+</nav>
+<p>预测目标的相邻帧变化量　·　点击曲线定位，虚线为告警阈值</p>
+<div id="charts"></div>
+<small>左侧为实录画面，右侧为仿真执行结果。仿真无任务物体，未标定实物工具偏移。第 0 帧相对首帧实测位姿计算。</small>
+</section>
+<aside><b>定位告警</b><select id="filter" aria-label="告警类型"></select><div id="events"></div></aside>
+</main>
+<script>
+const {name:episode,hz,stride,samples,limits} = __REPLAY_DATA__;
+const el = selector => document.querySelector(selector);
+const video=el('video'), n=samples.length;
+el('#episode').textContent=episode;
+el('#stats').textContent=n+' 帧　/　'+hz+' Hz　/　每 '+stride+' 帧重新推理';
+const labels={position_jump:'位置跳变',rotation_jump:'旋转跳变',gripper_chatter:'夹爪反复切换',
+  workspace_out_of_bounds:'超出工作空间',gripper_out_of_bounds:'夹爪越界',controller_saturation:'控制器饱和',
+  large_tracking_error:'位置跟踪偏差',large_rotation_tracking_error:'旋转跟踪偏差',robot_table_contact:'桌面或地面接触'};
+const frame=()=>Math.min(n-1,Math.floor(video.currentTime*hz+1e-5));
+function seek(i){
+  if(!video.readyState)return;
+  video.pause();
+  video.currentTime=(Math.min(n-1,Math.max(0,i))+.5)/hz;
+  sync();
+}
+function sync(){
+  const i=frame(), [mm,deg]=samples[i];
+  el('output').textContent='帧 '+i+'　'+mm.toFixed(1)+' mm　'+deg.toFixed(2)+'°';
+  document.querySelectorAll('svg line.cursor').forEach(line=>line.setAttribute('transform','translate('+1000*(i+.5)/n+' 0)'));
+  document.querySelectorAll('#events button').forEach(b=>b.setAttribute('aria-current',Number(b.value)===i));
+}
+function toggle(){if(video.paused)video.play();else video.pause()}
+el('#play').onclick=video.onclick=toggle;
+video.onplay=()=>{el('#play').textContent='暂停'};
+video.onpause=()=>{el('#play').textContent='播放'};
+el('#speed').onchange=e=>video.playbackRate=Number(e.target.value);
+el('#prev').onclick=()=>seek(frame()-1);
+el('#next').onclick=()=>seek(frame()+1);
+document.onkeydown=e=>{
+  if(e.target.tagName==='SELECT'||!['ArrowLeft','ArrowRight'].includes(e.key))return;
+  e.preventDefault();seek(frame()+(e.key==='ArrowLeft'?-1:1));
+};
+for(const [key,title] of Object.entries(labels)){
+  const total=samples.filter(s=>s[3].includes(key)).length;
+  if(total)el('#filter').add(new Option(title+'  ('+total+')',key));
+}
+function list(){
+  const key=el('#filter').value, events=el('#events');
+  events.replaceChildren();
+  if(!key)events.textContent='未触发告警';
+  samples.forEach(([mm,deg,q,flags],i)=>{
+    if(!flags.includes(key))return;
+    const b=document.createElement('button'), value=document.createElement('span');
+    b.value=i;b.textContent='帧 '+i+'　'+(i/hz).toFixed(2)+' s';
+    value.textContent=key==='position_jump'?mm.toFixed(1)+' mm':key==='rotation_jump'?deg.toFixed(2)+'°':key.startsWith('gripper')?'q '+q.toFixed(3):'定位';
+    b.append(value);b.onclick=()=>seek(i);events.append(b);
+  });
+  sync();
+}
+limits.forEach((limit,k)=>{
+  const max=Math.max(limit,...samples.map(s=>s[k]))*1.12;
+  const y=v=>50-48*v/max;
+  const points=samples.map((s,i)=>[1000*(i+.5)/n,y(s[k])].join(',')).join(' ');
+  const chart=document.createElement('div');
+  chart.innerHTML='<small>'+(k?'旋转角度　°':'位置距离　mm')+'</small>'+
+    '<svg viewBox="0 0 1000 52" preserveAspectRatio="none"><path stroke="#de9162" stroke-dasharray="5 4" d="M0 '+y(limit)+'h1000"/>'+
+    '<polyline fill="none" stroke="#65e3d0" stroke-width="1.6" points="'+points+'"/>'+
+    '<line class="cursor" y2="52" stroke="white" stroke-width="2"/></svg>';
+  chart.querySelector('svg').onclick=e=>seek(Math.floor(n*e.offsetX/e.currentTarget.clientWidth));
+  el('#charts').append(chart);
+});
+video.onseeked=sync;
+if(video.requestVideoFrameCallback){
+  function tick(){sync();video.requestVideoFrameCallback(tick)}
+  video.requestVideoFrameCallback(tick);
+}else video.ontimeupdate=sync;
+el('#filter').onchange=list;
+list();
+</script>
+</html>

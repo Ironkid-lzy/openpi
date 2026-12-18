@@ -1,5 +1,7 @@
 # UR5e single-camera data for π0.5
 
+See [offline UR5e motion replay](ur5e_replay/README.md) to inspect a policy in MuJoCo before deployment.
+
 The source is `/home/zichen/github/LieSpline-DP/data/real_robot/episodes_single_camera`.
 It contains 48 successful episodes and 15,539 frames at 15 Hz. Each frame has
 one 224×224 RGB image, a measured TCP pose and gripper opening, and the
