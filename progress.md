@@ -111,3 +111,54 @@ uv run --no-sync --offline python -m pytest -q examples/real_robot/ur5e_replay s
 
 - 留出集 `episode_000` 共 38 块、380 帧。两次回放逐帧日志完全一致，已对照全部未限幅目标与动作块，ffprobe 解码 380 帧，视频 25.33 s。用最终模板重新生成 `$run/review/review.html` 并用 Chrome 验证播放、慢放、告警筛选、跳到第 280 帧和逐帧切换。OpenPI 环境 20 项通过，跳过 MuJoCo 场景测试。仿真环境 10 项通过，跳过 WebSocket 测试。两个环境互补。Ruff、格式及差异检查通过。WebSocket 使用本地模拟策略，未运行三个 student 的权重。
 - 位置跳变 13 帧，最大 44.62 mm（第 20 帧）。旋转跳变 2 帧，最大 13.68°（第 280 帧）。均为 10 帧块交接，策略重新锚定在实录状态，不能据此归因为 CM 或真机抖动。夹爪开度预测范围约 [-0.0586, 5.0315]，175 帧超出 [0,5]，第 180、181、195 帧触发反复开合提示。无工作空间越界、仿真桌面接触、饱和或跟踪误差告警。未连接真机。下一步人工检查视频，统一执行步数后用相同留出集复核其余策略。待验收后再合并。
+
+## 2026-12-18 最终 LoRA Teacher 在 GPU 上重跑 episode_000
+
+- `feature/ur5e-sim-replay` 的 `37a5ae3`，沿用上节 Python 3.11、JAX 0.5.3、MuJoCo 3.2.3、robosuite 1.5.1 和 EGL 环境。使用 RTX 5090 重新推理，无训练或真机连接。当前 `~/openpi_runs/ur5e-vap` 是指向 `~/github/openpi/checkpoints/ur5e-vap` 的符号链接。最高步数为 17239，使用该目录中的参数和归一化统计。与上节同一留出示范，steps.npz 的 SHA-256 一致。
+- 在 `~/github/openpi-sim` 按上节设置 UV_PROJECT_ENVIRONMENT、PYTHONPATH、缓存及线程数，执行以下命令。输出和日志均保留在仓库外。
+
+```bash
+DATA="$HOME/github/LieSpline-DP/data/real_robot/episodes_single_camera/episode_000"
+BASE="$HOME/openpi_runs/ur5e-vap/pi05_ur5e_single_camera_lora_teacher/ur5e_teacher_b16_17240"
+SIM="$HOME/miniconda3/envs/liespline-dp-cu128/bin/python"
+run="$HOME/openpi_runs/ur5e-sim/teacher17239_ep000_gpu_20261218_133213"
+XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_PLATFORMS=cuda,cpu uv run --no-sync --offline python -u -m examples.real_robot.ur5e_replay.predict --episode "$DATA" --checkpoint "$BASE/17239" --output "$run" --euler-steps 8 --seed 0 --execute-steps 10 > "$run.predict.log" 2>&1
+MUJOCO_GL=egl NUMBA_DISABLE_JIT=1 "$SIM" -m examples.real_robot.ur5e_replay.render "$run" > "$run.render.log" 2>&1
+ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,duration,avg_frame_rate,width,height -of csv=p=0 "$run/sim/replay.mp4"
+```
+
+- 38 个动作块、380 帧均完成，逐帧对照目标与原始块一致，实测和仿真 TCP、预测及仿真命令均有限。视频 1152×640，15 Hz，25.33 秒。位置跳变 13 帧，最大 45.34 mm（第 20 帧）。旋转跳变 2 帧，最大 13.73°（第 280 帧）。与上次 CPU 回放的位置、旋转告警帧一致，均在重新推理的边界。夹爪目标范围约 [-0.0537, 5.0307]，172 帧超出 [0,5]，第 180、181、195 帧有反复开合告警。未触发工作空间、接触、控制器饱和及跟踪误差告警。下一步在 `$run/sim/review.html` 人工检查上述片段。回放只检查实录观测下的运动，不能作为实机验收。
+
+## 2026-12-18 桌面动作检查台与四种策略的双示范验证
+
+- 仿真分支 `feature/ur5e-sim-replay`，基于 `37a5ae3`，界面提交 `de37992`。沿用上节 GPU、OpenPI、实录目录、权重目录和仿真环境，增加 Tk 8.6 与 X11。使用系统 Tk 解决本机 Conda 中文字体缺失。Student 仅在独立推理进程导入已有 `~/github/openpi-spline` 策略实现，工作树基于 `15d4422`，含未提交改动。验证时 `src/openpi/training/ur5e_distillation.py` 的 SHA-256 为 `1084db356c80ae7fdf762e1d68a5782ad525348d2b9b764ddeeb7211d38ade71`。未改动训练分支，未训练或连接真机。
+- 由 Tk 的「开始仿真」启动独立 Python 3.11 进程。默认选择留出示范 `episode_000` 和 `episode_010`，依次加载四种策略，每批只加载一次权重，使用相同示范顺序，种子 0，每个观测执行 10 帧，15 Hz。Teacher 为 `pi05_ur5e_single_camera_lora_teacher/ur5e_teacher_b16_17240/17239`，Euler 8 步。纯 CM、方案一为 `cm_b16_17240_8h/4000`，方案三为 `spline_cm_b16_17240_7h_aot/3400`，使用各自记录的 Teacher、online 权重和两次网络调用。只有方案一启用额外平滑。
+- 输出根目录 `~/openpi_runs/ur5e-sim`。前三个 Student 短测和脚本调试结果放在 `gui_validation_f0XZg4`，每条 20 帧。完整批次如下，每批有 `inference.log`、各示范的 `manifest.json`、`chunks.jsonl` 及 `inspection/steps.jsonl` 和 `inspection/summary.json`。表内两个数字按示范 000、010 排列。
+
+| 策略 | 完整批次目录 | 位置跳变帧数 | 旋转跳变帧数 |
+|---|---|---|---|
+| Teacher | `teacher_20261218_135025_380288` | 13 / 9 | 2 / 7 |
+| 纯 CM | `cm_20261218_135249_375024` | 14 / 7 | 5 / 8 |
+| 方案一 | `smooth_20261218_135319_998394` | 16 / 12 | 4 / 8 |
+| 方案三 | `spline-cm_20261218_135352_697173` | 17 / 12 | 4 / 8 |
+
+在 `~/github/openpi-sim` 沿用上文环境变量，实际执行以下检查。界面自动化脚本为本机临时文件，可用桌面入口和相同选择复跑。
+
+```bash
+xvfb-run -a -s "-screen 0 1600x1100x24" "$SIM" -u /tmp/ur5e_ui_test.py
+for test in /tmp/ur5e_students_full.py /tmp/ur5e_history.py; do
+  xvfb-run -a -s "-screen 0 1600x1100x24" /lib64/ld-linux-x86-64.so.2 --preload /usr/lib/x86_64-linux-gnu/libtcl8.6.so:/usr/lib/x86_64-linux-gnu/libtk8.6.so "$SIM" -u "$test"
+done
+python /tmp/ur5e_verify_full.py
+D=examples/real_robot/ur5e_replay
+uv run --no-sync --offline ruff check "$D"
+uv run --no-sync --offline ruff format --check "$D"
+xvfb-run -a -s "-screen 0 1600x1100x24" "$SIM" -m pytest -q "$D"
+JAX_PLATFORMS=cpu uv run --no-sync --offline python -m pytest -q "$D" src/openpi/transforms_test.py
+ROOT="$HOME/openpi_runs/ur5e-sim"
+nohup setsid ./scripts/ur5e_viewer.sh --run "$ROOT/teacher_20261218_135025_380288" </dev/null >"$ROOT/viewer_20261218_135511.log" 2>&1 &
+cmp "$ROOT/inspect_20261218_135512_193230/episode_000/inspection/steps.jsonl" "$ROOT/teacher_20261218_135025_380288/episode_000/inspection/steps.jsonl"
+```
+
+- 仿真环境通过 12 项、跳过 WebSocket。OpenPI 环境通过 21 项、跳过两项仿真测试。Ruff、格式和差异检查通过。Xvfb 验证播放、暂停、视角、定位告警、两条切换和最近四批恢复。实际桌面 `:1` 用 xwininfo 和 xprop 确认窗口可见、已获焦点，首条日志复算一致。
+- 四批各完成 380 + 408 帧，共 3152 帧。逐帧检查目标与预测块一致，实测及仿真 TCP 有限，方案一额外核对平滑前目标。各批都有夹爪数值越界，仿真已限幅。四种策略的第 010 条第 80 帧都有旋转跟踪误差告警。下一步人工慢放第 000 条第 20、280 帧与第 010 条第 80 帧。注意实录重新锚定与动作块边界影响，不能据此判断实机安全或策略优劣。待人工验收后再合并。
