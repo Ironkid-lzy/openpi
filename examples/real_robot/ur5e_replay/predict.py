@@ -75,7 +75,7 @@ def predict(policy, source, episode, output, *, execute_steps=10, max_frames=Non
             }
             # Use independent noise per observation. A remote server owns its RNG.
             kwargs = {}
-            if "teacher" in source:
+            if "action_dim" in source:
                 rng = np.random.default_rng([source["seed"], i])
                 kwargs["noise"] = rng.standard_normal((recording.HORIZON, source["action_dim"]), dtype=np.float32)
             started = time.monotonic()

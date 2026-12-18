@@ -129,6 +129,54 @@ def write_review(output, info):
     (output / "review.html").write_text(template.replace("__REPLAY_DATA__", payload))
 
 
+def motion(sim, info, data, chunks, summary):
+    """Advance physics exactly once per recorded frame for both viewers."""
+    from examples.real_robot.ur5e_replay import scene
+
+    sim.reset()
+    previous = np.r_[data["tcp_actual"][0], data["gripper_actual_q"][0]]
+    summary["alignment"] = scene.align_first_pose(sim, previous[:3], Rotation.from_rotvec(previous[3:6]).as_quat())
+    if abs(scene.gripper_q(sim) - previous[6]) > 0.5:
+        raise ValueError("Initial simulated gripper differs from recording by more than 0.5 q")
+    last_flip = -8
+    for i in range(info["frames"]):
+        block, offset = divmod(i, info["execute_steps"])
+        chunk = chunks[block]
+        target = chunk["actions"][offset]
+        before = scene.pose_from_sim(sim)
+        applied, flags, metrics = check_action(target, previous, before)
+        if (target[6] > 2.5) != (previous[6] > 2.5):
+            if i - last_flip < 8:
+                flags.append("gripper_chatter")
+            last_flip = i
+        command = scene.target_to_osc(before, applied)
+        if np.max(np.abs(command[:6])) >= 0.999:
+            flags.append("controller_saturation")
+        sim.step(command)
+        if scene.table_contact(sim):
+            flags.append("robot_table_contact")
+        pos, rotation = scene.pose_from_sim(sim)
+        row = {
+            "frame": i,
+            "total_frames": info["frames"],
+            "observation_frame": chunk["observation_frame"],
+            "timestamp": float(data["timestamp"][i]),
+            "recorded_tcp": data["tcp_actual"][i].tolist(),
+            "recorded_gripper_q": float(data["gripper_actual_q"][i]),
+            "target": target.tolist(),
+            "applied_target": applied.tolist(),
+            "osc_command": command.tolist(),
+            "sim_tcp": np.r_[pos, rotation.as_rotvec()].tolist(),
+            "sim_gripper_q_estimate": scene.gripper_q(sim),
+            "warnings": flags,
+            **metrics,
+        }
+        if "raw_actions" in chunk:
+            row["before_postprocess"] = chunk["raw_actions"][offset].tolist()
+        previous = target
+        yield row
+
+
 def replay(run: Path, output: Path):
     os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
@@ -148,57 +196,18 @@ def replay(run: Path, output: Path):
     recording.dump(output / "summary.json", summary)
     sim = scene.make_scene()
     try:
-        sim.reset()
-        previous = np.r_[data["tcp_actual"][0], data["gripper_actual_q"][0]]
-        summary["alignment"] = scene.align_first_pose(sim, previous[:3], Rotation.from_rotvec(previous[3:6]).as_quat())
-        if abs(scene.gripper_q(sim) - previous[6]) > 0.5:
-            raise ValueError("Initial simulated gripper differs from recording by more than 0.5 q")
-        last_flip = -8
         with (
             (output / "steps.jsonl").open("x") as log,
             imageio.get_writer(str(output / "replay.mp4"), fps=recording.HZ, codec="libx264", quality=8) as writer,
         ):
-            for i in range(info["frames"]):
-                block, offset = divmod(i, info["execute_steps"])
-                chunk = chunks[block]
-                target = chunk["actions"][offset]
-                before = scene.pose_from_sim(sim)
-                applied, flags, metrics = check_action(target, previous, before)
-                if (target[6] > 2.5) != (previous[6] > 2.5):
-                    if i - last_flip < 8:
-                        flags.append("gripper_chatter")
-                    last_flip = i
-                command = scene.target_to_osc(before, applied)
-                if np.max(np.abs(command[:6])) >= 0.999:
-                    flags.append("controller_saturation")
-                sim.step(command)
-                if scene.table_contact(sim):
-                    flags.append("robot_table_contact")
-                pos, rotation = scene.pose_from_sim(sim)
-                row = {
-                    "frame": i,
-                    "total_frames": info["frames"],
-                    "observation_frame": chunk["observation_frame"],
-                    "timestamp": float(data["timestamp"][i]),
-                    "recorded_tcp": data["tcp_actual"][i].tolist(),
-                    "recorded_gripper_q": float(data["gripper_actual_q"][i]),
-                    "target": target.tolist(),
-                    "applied_target": applied.tolist(),
-                    "osc_command": command.tolist(),
-                    "sim_tcp": np.r_[pos, rotation.as_rotvec()].tolist(),
-                    "sim_gripper_q_estimate": scene.gripper_q(sim),
-                    "warnings": flags,
-                    **metrics,
-                }
-                if "raw_actions" in chunk:
-                    row["before_postprocess"] = chunk["raw_actions"][offset].tolist()
+            for row in motion(sim, info, data, chunks, summary):
+                i = row["frame"]
                 print(json.dumps(row, allow_nan=False), file=log)
                 rgb = recording.image_at(episode, data, i)
                 writer.append_data(video_frame(rgb, scene.render(sim), row, episode.name))
-                for flag in flags:
+                for flag in row["warnings"]:
                     warning_frames[flag].append(i)
                 summary["frames"] += 1
-                previous = target
         write_review(output, info)
         summary["renderer_resets"] = getattr(sim, "_renderer_resets", 0)
         summary["status"] = "completed"

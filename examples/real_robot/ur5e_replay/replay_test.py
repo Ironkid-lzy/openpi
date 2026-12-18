@@ -154,3 +154,57 @@ def test_websocket_smoothing_outputs(episode, tmp_path):
     _, _, _, chunks = render.load_run(out)
     assert len(chunks) == 1
     np.testing.assert_allclose(chunks[0]["raw_actions"] - chunks[0]["actions"], 0.001, atol=1e-6)
+
+
+def test_checkpoint_selection(tmp_path):
+    from examples.real_robot.ur5e_replay import batch
+
+    teacher = tmp_path / predict.TEACHER / "experiment" / "17239"
+    (teacher / "params").mkdir(parents=True)
+    (teacher / "assets").mkdir()
+    assert batch.checkpoints(tmp_path, "teacher") == [teacher]
+    for method, step in [("cm", "900"), ("cm", "4000"), ("spline-cm", "3400")]:
+        directory = tmp_path / method / step
+        directory.mkdir(parents=True)
+        recording.dump(directory / "manifest.json", {"method": method})
+    for kind in ("cm", "smooth"):
+        assert [p.name for p in batch.checkpoints(tmp_path, kind)] == ["4000", "900"]
+    assert batch.checkpoints(tmp_path, "spline-cm") == [tmp_path / "spline-cm/3400"]
+
+
+def test_desktop_review(episode, tmp_path, monkeypatch):
+    import os
+
+    if not os.environ.get("DISPLAY"):
+        pytest.skip("Requires X11 or xvfb-run")
+    monkeypatch.setenv("MUJOCO_GL", "egl")
+    monkeypatch.setenv("NUMBA_DISABLE_JIT", "1")
+    pytest.importorskip("robosuite")
+    tk = pytest.importorskip("tkinter")
+    from examples.real_robot.ur5e_replay import viewer
+
+    out = tmp_path / "predictions" / episode.name
+    predict.predict(StubPolicy(), {}, episode, out)
+    root = tk.Tk()
+    args = viewer.parse_args(["--dataset", str(tmp_path), "--output", str(tmp_path), "--run", str(out.parent)])
+    app = viewer.Viewer(root, args)
+    try:
+        assert not app.playing
+        assert app.listbox.curselection() == (0,)
+        view = app.viewport
+        view.advance()
+        current = view.sim.sim.data.qpos.copy()
+        app.seek(0)
+        app.move(viewer.mujoco.mjtMouse.mjMOUSE_ROTATE_V, 0.1, 0.1)
+        np.testing.assert_array_equal(current, view.sim.sim.data.qpos)
+        while view.steps is not None:
+            view.advance()
+        app.toggle()
+        assert app.playing
+        app.seek(12)
+        assert not app.playing
+        assert app.index == 12
+        assert (view.output / "steps.jsonl").read_text().count("\n") == 13
+        assert not (out / "inspection").exists()
+    finally:
+        app.close()

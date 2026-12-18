@@ -2,7 +2,37 @@
 
 从仓库根目录运行。在 OpenPI 环境中用记录的相机、TCP、夹爪和任务指令推理，再用单独的 MuJoCo 环境播放已保存的目标。回放没有真机控制接口。策略始终使用实录观测，仿真状态只用于控制和记录。
 
-## 使用本机 Teacher
+## 桌面动作检查台
+
+在本机图形桌面打开交互式 MuJoCo 视窗。只需启动一个程序。推理和仿真使用各自的 Python 环境，无需手动启动服务。
+
+```bash
+cd ~/github/openpi-sim
+./scripts/ur5e_viewer.sh
+```
+
+1. 在左侧选择策略与 checkpoint，默认选择训练步数最大的目录。Teacher 使用 8 步 Euler。纯 CM 与方案一使用同一份 CM 权重，方案一另外对动作做 LieSpline 平滑。方案三选择独立的 Spline-CM 权重。Student 默认选 `online`，可改用 `ema`。
+2. 单击示范名称即可选中或取消，可多选。默认选 `episode_000` 和 `episode_010`。也可点击「留出集 5 条」。默认每块执行 10 帧，设为 1 就每帧重新读一次观测并推理。
+3. 点击「开始仿真」。每批只加载一次模型，整批推理完成后自动播放第一条，播完自动切到下一条。推理中可取消。中央标题标明当前回放的模型和示范，切换左侧选项只影响下一批。
+4. 左键拖动旋转，右键拖动平移，滚轮缩放。空格播放或暂停，左右键逐帧，支持慢放、拖动时间轴、切换上一条或下一条。当前示范的物理仿真会提前计算，浅色进度区域可回看。转动视角和跳帧不改变仿真状态。
+5. 右侧同步显示当前实录 RGB、实测 TCP、未限幅的预测目标和仿真步进后的 TCP。下方标明本块使用的观测帧。橙色标记对应告警列表，点击列表可暂停并定位。默认「动作告警」排除夹爪数值越界，仍包含夹爪反复开合。切换「全部告警」可查看所有标记。
+6. 用「最近推理」重看整批结果，也可点「打开预测目录」选择含 `manifest.json` 的单条预测或整批目录，或使用 `./scripts/ur5e_viewer.sh --run /path/to/predictions` 在首帧暂停。回看只需要实录数据和预测文件，无需再次加载权重。
+
+「查看输出」打开本批目录。默认根目录为 `~/openpi_runs/ur5e-sim`。新推理保留 `inference.log` 和各示范的预测文件。每条示范完成物理计算后写入 `episode_*/inspection/{steps.jsonl,summary.json}`。提前切换可能导致该条尚未写入。重开历史结果写入新的 `inspect_*` 目录。需要视频时对单条预测运行下文的 `render`。
+
+本机默认使用 `~/miniconda3/envs/liespline-dp-cu128/bin/python` 渲染，依赖 Tk、EGL 和图形桌面。可通过 `UR5E_SIM_PYTHON` 覆盖。启动脚本为本机 Conda 环境加载支持中文字体的系统 Tk 8.6。其他路径用 `--help` 查看。路径以仓库根目录为基准。
+
+| 参数 | 本机默认值 | 用途 |
+|---|---|---|
+| `--openpi` | `~/github/openpi` | Python 3.11 的 `.venv` 与数据缓存 |
+| `--research` | `~/github/openpi-spline` | 仅 Student 推理子进程导入其中的 `ur5e_vap_policy` 及相关模块 |
+| `--models` | `~/openpi_runs/ur5e-vap` | Teacher checkpoint 和带方法标识的 Student 权重目录 |
+| `--dataset` | `~/github/LieSpline-DP/data/real_robot/episodes_single_camera` | 实录示范 |
+| `--output` | `~/openpi_runs/ur5e-sim` | 预测、检查记录及历史菜单来源 |
+
+本地推理按观测帧号与种子 0 生成初始噪声。CM 的中间重加噪由策略本身管理。对照时保持示范顺序、执行步数和权重类型一致。此工具用于人工检查动作，场景和告警的适用范围见文末。
+
+## 命令行使用本机 Teacher
 
 下面这组命令使用本机已有的两个 Python 环境，并把新结果写到仓库外。每次使用新目录。首次检查可在推理命令后加 `--max-frames 20`。
 
